@@ -111,6 +111,9 @@ async function startServer() {
     res.json({ key: (process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY) ? "configured" : "missing" });
   });
 
+  // In-memory cache for fast DTC lookups
+  const dtcCache = new Map<string, string>();
+
   // Streaming AI Chat endpoint for AIChatbot.tsx
   app.post("/api/gemini/chat", async (req, res) => {
     try {
@@ -123,12 +126,12 @@ async function startServer() {
         return;
       }
 
-      // Map models to valid current generation models
+      // Map models for lowest latency and highest capability
       let selectedModel = "gemini-3.8-flash";
-      if (modelType === "gemini-3.1-pro-preview" || modelType === "gemini-4-argon") {
+      if (modelType === "gemini-3.1-flash-lite") {
+        selectedModel = "gemini-3.5-flash-lite"; // Ultra-low TTFT for fast responses
+      } else if (modelType === "gemini-3.1-pro-preview" || modelType === "gemini-4-argon") {
         selectedModel = "gemini-3.8-flash";
-      } else if (modelType === "gemini-3.1-flash-lite") {
-        selectedModel = "gemini-3.5-flash-lite";
       } else if (modelType === "gemini-3.5-flash") {
         selectedModel = "gemini-3.8-flash";
       }
@@ -145,24 +148,46 @@ async function startServer() {
         tools.push({ googleSearch: {} });
       }
 
+      // Compact & sanitize history to reduce token evaluation latency and prevent role validation errors
       const formattedContents: any[] = [];
       if (Array.isArray(history)) {
-        for (const item of history) {
-          if (item && item.text) {
-            formattedContents.push({
-              role: item.role === 'user' ? 'user' : 'model',
-              parts: [{ text: item.text }]
-            });
+        const recentHistory = history.slice(-10); // Keep last 10 messages for low latency
+        for (const item of recentHistory) {
+          if (item && item.text && typeof item.text === 'string') {
+            if (item.text.startsWith('Hi there! I am your AI Co-pilot')) continue;
+            const r = item.role === 'user' ? 'user' : 'model';
+            if (formattedContents.length > 0 && formattedContents[formattedContents.length - 1].role === r) {
+              formattedContents[formattedContents.length - 1].parts[0].text += `\n${item.text}`;
+            } else {
+              formattedContents.push({ role: r, parts: [{ text: item.text }] });
+            }
           }
         }
       }
-      formattedContents.push({
-        role: 'user',
-        parts: [{ text: message || "Hello" }]
-      });
 
+      // Ensure conversation starts with 'user'
+      if (formattedContents.length > 0 && formattedContents[0].role !== 'user') {
+        formattedContents.shift();
+      }
+
+      // Add current message
+      if (formattedContents.length > 0 && formattedContents[formattedContents.length - 1].role === 'user') {
+        formattedContents[formattedContents.length - 1].parts[0].text += `\n${message || "Hello"}`;
+      } else {
+        formattedContents.push({
+          role: 'user',
+          parts: [{ text: message || "Hello" }]
+        });
+      }
+
+      // Flush response headers immediately to eliminate time-to-first-token delay on proxies
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       res.setHeader('Transfer-Encoding', 'chunked');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      res.flushHeaders();
+      if (req.socket) req.socket.setNoDelay(true);
 
       const responseStream = await ai.models.generateContentStream({
         model: selectedModel,
@@ -170,12 +195,17 @@ async function startServer() {
         config: {
           systemInstruction: systemRoleText,
           tools: tools.length > 0 ? tools : undefined,
+          temperature: 0.6,
+          maxOutputTokens: 1024
         }
       });
 
       for await (const chunk of responseStream) {
         if (chunk.text) {
           res.write(chunk.text);
+          if (typeof (res as any).flush === 'function') {
+            (res as any).flush();
+          }
         }
       }
       res.end();
@@ -239,8 +269,7 @@ async function startServer() {
               }
             }
           ]
-        },
-        { googleSearch: {} }
+        }
       ];
 
       const systemInstruction = `You are DriveLogic AI, an expert automotive diagnostics and GPS route optimization AI.
@@ -267,6 +296,8 @@ Vehicle Model: ${contextData?.vehicleModel || 'Standard Vehicle'}.`;
         config: { 
           tools: tools as any,
           systemInstruction,
+          temperature: 0.1,
+          maxOutputTokens: 150
         }
       });
 
@@ -320,7 +351,8 @@ Keep the tone professional, technical yet accessible, and concise. Use Markdown.
         model,
         contents: prompt,
         config: {
-          tools: [{ googleSearch: {} }]
+          temperature: 0.25,
+          maxOutputTokens: 600
         }
       });
       res.json({ text: response.text });
@@ -330,21 +362,34 @@ Keep the tone professional, technical yet accessible, and concise. Use Markdown.
     }
   });
 
-  // DTC Code Lookup endpoint
+  // DTC Code Lookup endpoint (with in-memory cache for 0ms repeated lookups)
   app.post("/api/gemini/dtc", async (req, res) => {
     try {
       const { code } = req.body;
+      const codeKey = String(code || '').trim().toUpperCase();
+      if (!codeKey) {
+        return res.status(400).json({ error: "DTC code is required", text: null });
+      }
+
+      if (dtcCache.has(codeKey)) {
+        return res.json({ text: dtcCache.get(codeKey) });
+      }
+
       const model = "gemini-3.8-flash";
-      const prompt = `You are an expert automotive diagnostics AI. Provide a concise, plain English explanation of the OBD-II Diagnostic Trouble Code (DTC) ${code}. Include the likely causes, safety implications, and recommended actions. Keep the response under 150 words.`;
+      const prompt = `You are an expert automotive diagnostics AI. Provide a concise, plain English explanation of the OBD-II Diagnostic Trouble Code (DTC) ${codeKey}. Include the likely causes, safety implications, and recommended actions. Keep the response under 150 words.`;
 
       const response = await ai.models.generateContent({
         model,
         contents: prompt,
         config: {
-          tools: [{ googleSearch: {} }]
+          temperature: 0.2,
+          maxOutputTokens: 250
         }
       });
-      res.json({ text: response.text });
+
+      const explanation = response.text || "No explanation available.";
+      dtcCache.set(codeKey, explanation);
+      res.json({ text: explanation });
     } catch (e: any) {
       console.warn("[DriveLogicAI] DTC error:", e.message);
       res.status(500).json({ error: e.message, text: null });
@@ -424,6 +469,9 @@ Provide 1-3 proactive alerts for upcoming harsh driving conditions, road hazards
 
   wss.on("connection", async (clientWs) => {
     console.log("[DriveLogicAI] WebSocket connected to /live");
+    if ((clientWs as any)._socket) {
+      (clientWs as any)._socket.setNoDelay?.(true);
+    }
     
     let session: any = null;
     let messageQueue: any[] = [];
@@ -457,15 +505,6 @@ Provide 1-3 proactive alerts for upcoming harsh driving conditions, road hazards
       clientWs.send(JSON.stringify({ error: "GEMINI_API_KEY is not configured on the server." }));
       clientWs.close();
       return;
-    }
-
-    try {
-      await ai.models.generateContent({
-        model: "gemini-3.8-flash",
-        contents: "ping"
-      });
-    } catch (e: any) {
-      console.warn("[DriveLogicAI] API Key validation notice:", e.message);
     }
 
     try {

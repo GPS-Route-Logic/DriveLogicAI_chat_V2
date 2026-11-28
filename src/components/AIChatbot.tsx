@@ -21,16 +21,17 @@ export function AIChatbot({ isOpen, onClose, userId }: { isOpen: boolean, onClos
   const [role, setRole] = useState<'General Assistant' | 'Mechanic' | 'Navigator'>('General Assistant');
   const [interactionId, setInteractionId] = useState<string | undefined>(undefined);
   
+  const isStreamingRef = useRef(false);
   const endOfMessagesRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    endOfMessagesRef.current?.scrollIntoView({ behavior: 'smooth' });
+    endOfMessagesRef.current?.scrollIntoView({ behavior: isStreamingRef.current ? 'auto' : 'smooth' });
     
-    // Sync to Firestore whenever messages change, as long as it's not just the default
-    if (userId && messages.length > 1) {
+    // Sync to Firestore only when idle (never during streaming chunks to eliminate network thrashing & latency)
+    if (userId && messages.length > 1 && !isStreamingRef.current && !isLoading) {
       setDoc(doc(db, 'users', userId), { chatHistory: messages }, { merge: true }).catch(console.error);
     }
-  }, [messages, userId]);
+  }, [messages, userId, isLoading]);
 
   useEffect(() => {
     if (userId) {
@@ -87,21 +88,47 @@ export function AIChatbot({ isOpen, onClose, userId }: { isOpen: boolean, onClos
       const reader = response.body?.getReader();
       const decoder = new TextDecoder();
       let aiResponse = '';
+      isStreamingRef.current = true;
 
       if (reader) {
+        let rafId: number | null = null;
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
           const chunk = decoder.decode(value, { stream: true });
           aiResponse += chunk;
-          setMessages(prev => {
-            const newMsgs = [...prev];
-            newMsgs[newMsgs.length - 1].text = aiResponse;
-            return newMsgs;
-          });
+
+          if (rafId === null) {
+            rafId = requestAnimationFrame(() => {
+              rafId = null;
+              setMessages(prev => {
+                const newMsgs = [...prev];
+                if (newMsgs.length > 0 && newMsgs[newMsgs.length - 1].role === 'ai') {
+                  newMsgs[newMsgs.length - 1] = { ...newMsgs[newMsgs.length - 1], text: aiResponse };
+                }
+                return newMsgs;
+              });
+            });
+          }
         }
+        if (rafId !== null) cancelAnimationFrame(rafId);
       }
+
+      isStreamingRef.current = false;
+      const finalizedText = aiResponse;
+      setMessages(prev => {
+        const newMsgs = [...prev];
+        if (newMsgs.length > 0 && newMsgs[newMsgs.length - 1].role === 'ai') {
+          newMsgs[newMsgs.length - 1] = { ...newMsgs[newMsgs.length - 1], text: finalizedText };
+        }
+        // Persist completed conversation turn to Firestore once
+        if (userId && newMsgs.length > 1) {
+          setDoc(doc(db, 'users', userId), { chatHistory: newMsgs }, { merge: true }).catch(console.error);
+        }
+        return newMsgs;
+      });
     } catch (err: any) {
+      isStreamingRef.current = false;
       setMessages(prev => [...prev, { role: 'ai', text: `Error: ${err.message}` }]);
       setIsLoading(false);
     }
