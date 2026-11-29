@@ -114,6 +114,61 @@ async function startServer() {
   // In-memory cache for fast DTC lookups
   const dtcCache = new Map<string, string>();
 
+  // Resilient generation helpers with automatic fallback for high-demand spikes
+  async function generateWithFallback(
+    primaryModel: string,
+    params: any
+  ) {
+    const fallbackModels = [primaryModel, "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash"]
+      .filter((m, i, arr) => arr.indexOf(m) === i);
+
+    let lastError: any = null;
+    for (const model of fallbackModels) {
+      try {
+        return await ai.models.generateContent({
+          ...params,
+          model
+        });
+      } catch (err: any) {
+        lastError = err;
+        const msg = String(err?.message || '');
+        if (msg.includes("503") || msg.includes("high demand") || msg.includes("UNAVAILABLE") || err?.status === 503) {
+          console.warn(`[DriveLogicAI] Model ${model} is busy (503). Retrying with fallback...`);
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastError;
+  }
+
+  async function generateStreamWithFallback(
+    primaryModel: string,
+    params: any
+  ) {
+    const fallbackModels = [primaryModel, "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash"]
+      .filter((m, i, arr) => arr.indexOf(m) === i);
+
+    let lastError: any = null;
+    for (const model of fallbackModels) {
+      try {
+        return await ai.models.generateContentStream({
+          ...params,
+          model
+        });
+      } catch (err: any) {
+        lastError = err;
+        const msg = String(err?.message || '');
+        if (msg.includes("503") || msg.includes("high demand") || msg.includes("UNAVAILABLE") || err?.status === 503) {
+          console.warn(`[DriveLogicAI] Stream model ${model} is busy (503). Retrying with fallback...`);
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastError;
+  }
+
   // Streaming AI Chat endpoint for AIChatbot.tsx
   app.post("/api/gemini/chat", async (req, res) => {
     try {
@@ -127,13 +182,13 @@ async function startServer() {
       }
 
       // Map models for lowest latency and highest capability
-      let selectedModel = "gemini-3.8-flash";
-      if (modelType === "gemini-3.1-flash-lite") {
+      let selectedModel = "gemini-3.5-flash";
+      if (modelType === "gemini-3.1-flash-lite" || modelType === "gemini-3.5-flash-lite") {
         selectedModel = "gemini-3.5-flash-lite"; // Ultra-low TTFT for fast responses
       } else if (modelType === "gemini-3.1-pro-preview" || modelType === "gemini-4-argon") {
         selectedModel = "gemini-3.8-flash";
-      } else if (modelType === "gemini-3.5-flash") {
-        selectedModel = "gemini-3.8-flash";
+      } else {
+        selectedModel = "gemini-3.5-flash";
       }
 
       let systemRoleText = "You are DriveLogic AI, an advanced automotive assistant.";
@@ -189,8 +244,7 @@ async function startServer() {
       res.flushHeaders();
       if (req.socket) req.socket.setNoDelay(true);
 
-      const responseStream = await ai.models.generateContentStream({
-        model: selectedModel,
+      const responseStream = await generateStreamWithFallback(selectedModel, {
         contents: formattedContents,
         config: {
           systemInstruction: systemRoleText,
@@ -290,8 +344,7 @@ Vehicle Model: ${contextData?.vehicleModel || 'Standard Vehicle'}.`;
       }
       formattedHistory.push({ role: 'user', parts: [{ text }] });
 
-      const response = await ai.models.generateContent({
-        model,
+      const response = await generateWithFallback(model, {
         contents: formattedHistory,
         config: { 
           tools: tools as any,
@@ -312,7 +365,7 @@ Vehicle Model: ${contextData?.vehicleModel || 'Standard Vehicle'}.`;
   app.post("/api/gemini/diagnose", async (req, res) => {
     try {
       const { data, sensorHistory, vehicleModel } = req.body;
-      const model = "gemini-3.8-flash";
+      const model = "gemini-3.5-flash";
       
       const vehicleContext = vehicleModel ? `Vehicle Model: ${vehicleModel}` : `Vehicle Model: Standard`;
 
@@ -347,8 +400,7 @@ TASK:
 4. Offer specific actionable maintenance advice if needed.
 Keep the tone professional, technical yet accessible, and concise. Use Markdown.`;
 
-      const response = await ai.models.generateContent({
-        model,
+      const response = await generateWithFallback(model, {
         contents: prompt,
         config: {
           temperature: 0.25,
@@ -375,11 +427,10 @@ Keep the tone professional, technical yet accessible, and concise. Use Markdown.
         return res.json({ text: dtcCache.get(codeKey) });
       }
 
-      const model = "gemini-3.8-flash";
+      const model = "gemini-3.5-flash";
       const prompt = `You are an expert automotive diagnostics AI. Provide a concise, plain English explanation of the OBD-II Diagnostic Trouble Code (DTC) ${codeKey}. Include the likely causes, safety implications, and recommended actions. Keep the response under 150 words.`;
 
-      const response = await ai.models.generateContent({
-        model,
+      const response = await generateWithFallback(model, {
         contents: prompt,
         config: {
           temperature: 0.2,
@@ -402,7 +453,7 @@ Keep the tone professional, technical yet accessible, and concise. Use Markdown.
       const { trips } = req.body;
       if (!trips || trips.length < 2) return res.json({ text: "Not enough trip data for recommendations." });
       
-      const model = "gemini-3.8-flash";
+      const model = "gemini-3.5-flash";
       const tripSummary = trips.map((t: any) => ({
         damage: t.averageDamageScore,
         distance: t.distance,
@@ -413,8 +464,7 @@ Keep the tone professional, technical yet accessible, and concise. Use Markdown.
 Trips: ${JSON.stringify(tripSummary)}
 Provide 1-3 proactive alerts for upcoming harsh driving conditions, road hazards, or inefficient routes based on this data. Use Markdown.`;
 
-      const response = await ai.models.generateContent({
-        model,
+      const response = await generateWithFallback(model, {
         contents: prompt,
         config: {
           tools: [{ googleSearch: {} }]
